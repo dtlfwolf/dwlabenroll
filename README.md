@@ -1,0 +1,97 @@
+# DW-Lab Enrollment Registry
+
+First drop: a Linux local CLI and an OpenSSH target dispatcher for named task
+grants. No web service, CMK dependency, remote package installation or automatic
+host-key enrollment. Grant creation requires access as the OS identity owning
+the central registry; there is no built-in multi-user delegation in 0.1.0.
+
+## Install
+
+Requires Python 3.10+ and, on the registry machine, `/usr/bin/ssh-keygen` from
+OpenSSH. On targets, use OpenSSH with `restrict` and `expiry-time` support
+and synchronized clocks. Build with `make wheel` (requires setuptools, wheel
+and build), then install the wheel into an administrator-controlled Python
+environment with `python -m pip install --no-index --no-deps PATH_TO_WHEEL`.
+On the target, install into the environment whose interpreter you register
+below; it must not be writable by the SSH task account.
+
+## Issue a Grant
+
+Provision a dedicated central registry directory owned by the registry
+operator, mode 0700. The default is `/var/lib/dwlabenroll`; use `--state-dir`
+before the subcommand to select another. Use local storage with file locking
+and atomic rename. From the registry operator's local shell:
+
+```sh
+dwlabenroll system-register --system example-site --customer example-customer
+dwlabenroll task-register --system example-site --task example.status \
+  --account dwlab-task --python /opt/dwlabenroll/bin/python3 \
+  --handler /opt/example/bin/status
+dwlabenroll grant-issue --system example-site --task example.status \
+  --request-id example-install-01 --expires-at "$EXPIRY_UTC"
+dwlabenroll grant-list --system example-site
+```
+
+Set `EXPIRY_UTC` to a future `YYYY-MM-DDTHH:MM:SSZ` timestamp at most 30
+days away. Keep the request ID and deadline stable across build retries.
+An exact retry returns the same unexpired grant; a changed request or a
+second unexpired grant for the same system/task is rejected. To change a
+task definition, register a new, explicitly versioned name and retire the old
+one. Do not register general interpreters or tools that can execute other
+commands as task handlers.
+
+Key material is at `keys/<customer>/<system>/<task>/<grant-id>/identity`
+under the registry. The CLI never outputs the private key. Keys have mode
+0600, no passphrase for unattended operation, and must stay on the central
+system. Protect registry and key backups, and restrict and encrypt storage
+according to the provider's policy; POSIX permissions are not encryption.
+The metadata file contains audit events and public keys, not private keys.
+On an unclean interruption during issuance, there can be an unreferenced
+private key directory. Do not distribute it or adopt it. Review such
+directories against the registry with all issuers stopped before cleanup.
+
+## Install the Target Authorization
+
+As the target administrator, install a fixed root-owned handler with trusted
+root-owned directory ancestry. Configure a dedicated non-root account with
+no additional authentication methods, generic sudo rules or writable startup
+files. Install the grant's **complete** `authorized_keys` line (not its bare
+public key) in the root-managed key file for that account on the named target
+only. For a root-owned `AuthorizedKeysFile`, make it readable but not writable
+by the target account (e.g. 0644); it contains public keys only. The line
+binds the key to a dispatcher and expiry; the target account
+and system binding also depend on where you install the line. Do not reuse
+the same line on another host.
+
+Verify the SSH host key against a fingerprint obtained through a trusted
+channel before connecting. Use the issued identity to connect to the
+dedicated account and request exactly `example.status`. An empty request,
+other command or arguments are denied. The target runs the fixed handler as
+that account, without stdin or inherited caller environment. OpenSSH policy
+must not override the forced command or relax forwarding restrictions. Use
+the product's own reviewed privilege boundary if a task needs elevation.
+There is no privileged handler or customer-host login in this drop.
+
+## Revoke or Remove
+
+`dwlabenroll grant-revoke --grant-id ID` records **central** revocation.
+It is not remote removal and does not invalidate a copied private key.
+Remove the line from the target's authorization file to revoke before expiry;
+check the key can no longer connect. No automatic target-removal verification
+is provided. Expiry blocks new authentication; it does not terminate an
+already executing task. Sessions are subject to the dispatcher timeout.
+To remove the deployment, first retire target authorizations, then archive
+the relevant audit records and remove the private state and wheel per the
+provider's retention policy. Never remove other SSH authorizations.
+
+## Test
+
+`make test` requires pytest and OpenSSH key generation. The standalone
+`tests/ssh_acceptance.py` runs a disposable loopback-only sshd as root using
+an installed wheel and a named existing non-root account. It uses separate
+host keys, ports and authorization files and does not modify the main sshd
+or an account's real authorized keys. Run with the installed interpreter:
+
+```sh
+sudo /path/to/enroll-venv/bin/python -I tests/ssh_acceptance.py --account TEST_ACCOUNT
+```
