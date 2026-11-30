@@ -166,8 +166,27 @@ def test_operator_cannot_configure_targets_and_sockets_expose_separate_operation
     with pytest.raises(EnrollmentError, match="Only provider root"):
         GatewayTargetRegistry(gateway.store).configure(1003, "sat-a", TARGET)
     assert "run" not in ManagementChannel.OPERATIONS
-    assert GatewayChannel.OPERATIONS == {"run"}
+    assert GatewayChannel.OPERATIONS == {"run", "run-with-password"}
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection, pytest.raises(
         EnrollmentError, match="Unix stream",
     ):
         GatewayChannel().serve(connection, gateway.gateway)
+
+
+def test_typed_gateway_uses_verified_identity_never_persists_secret(gateway):
+    secret = "temporary-Gateway-test-only"
+    fields = {**REQUEST, "password": secret}
+    assert "error" in gateway.gateway.process(1003, "run-with-password", fields)
+    with gateway.store.locked() as state:
+        state["tasks"]["sat-a"][TASK]["input_kind"] = Task.SECRET_INPUT
+        gateway.store.save(state)
+    assert "error" in gateway.run()
+    assert "error" in gateway.gateway.process(1003, "run-with-password", {**fields, "actor": "bob"})
+    reply = gateway.gateway.process(1003, "run-with-password", fields)
+    assert "result" in reply
+    invocation, = gateway.calls
+    assert invocation.credentials.actor == "alice"
+    assert invocation.credentials.request_id == reply["request_id"]
+    assert secret not in repr(invocation)
+    with gateway.store.locked() as state:
+        assert secret not in str(state)

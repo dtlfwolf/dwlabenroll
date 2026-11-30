@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -15,6 +15,7 @@ from uuid import uuid4
 from .domain import EnrollmentError, Policy, Task
 from .staff import IdentityDirectory, OPERATORS
 from .storage import FileRegistry, PrivateStorage
+from .task_input import OperatorPassword
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class TaskInvocation:
     target: GatewayTarget
     task: Task
     identity: Path
+    credentials: OperatorPassword | None = field(default=None, repr=False)
 
 
 class TaskExecutor(Protocol):
@@ -69,7 +71,7 @@ class OpenSshExecutor:
                 known_hosts.write_text(f"{invocation.system} {target.host_key}\n", encoding="ascii")
                 result = subprocess.run(
                     [
-                        "/usr/bin/ssh", "-4nT", "-F", "/dev/null",
+                        "/usr/bin/ssh", "-4T" if invocation.credentials else "-4nT", "-F", "/dev/null",
                         "-b", target.source_address, "-i", str(invocation.identity),
                         "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
                         "-o", "PreferredAuthentications=publickey", "-o", "ClearAllForwardings=yes",
@@ -78,8 +80,11 @@ class OpenSshExecutor:
                         "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"HostKeyAlias={invocation.system}",
                         "-o", "ConnectTimeout=4", "--", f"{invocation.task.account}@{target.address}", target.task,
                     ],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=8, check=False,
+                    **({"input": invocation.credentials.frame()} if invocation.credentials
+                       else {"stdin": subprocess.DEVNULL}),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                    timeout=100 if invocation.credentials else 8, check=False,
                 )
         except subprocess.TimeoutExpired:
             return "ssh-timeout"
@@ -143,9 +148,19 @@ class TaskGateway:
                 if isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]{1,63}", value):
                     event[key] = value
             try:
-                if operation != "run" or set(fields) != {"customer", "system", "task"}:
+                required = {"customer", "system", "task"}
+                if operation == "run-with-password":
+                    required.add("password")
+                if operation not in {"run", "run-with-password"} or set(fields) != required:
                     raise EnrollmentError("Unsupported task request.")
                 invocation = self._authorize(state, uid, fields, event)
+                expected = Task.SECRET_INPUT if operation == "run-with-password" else "none"
+                if invocation.task.input_kind != expected:
+                    raise EnrollmentError("The task requires a different input protocol.")
+                if operation == "run-with-password":
+                    invocation = replace(invocation, credentials=OperatorPassword(
+                        event["actor"], event["request_id"], fields["password"],
+                    ))
             except (EnrollmentError, KeyError) as denial:
                 reason = str(denial) if isinstance(denial, EnrollmentError) else "Provider account could not be resolved."
                 self._audit(state, event, "denied", reason=reason)

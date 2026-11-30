@@ -60,7 +60,7 @@ class EnrollmentRegistry:
                 raise EnrollmentError("Unknown system.")
             tasks = state["tasks"].setdefault(system, {})
             previous = tasks.get(task.name)
-            if previous is not None and previous != definition:
+            if previous is not None and Task(**previous) != task:
                 raise EnrollmentError("Task already defined; register an explicitly versioned name for changes.")
             if previous is None:
                 tasks[task.name] = definition

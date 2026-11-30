@@ -117,5 +117,5 @@ class GatewayChannel(LocalChannel):
     """Expose task requests, but no staff, target or key management."""
 
     SOCKET = "/run/dwlabenroll-gateway.sock"
-    OPERATIONS = frozenset({"run"})
-    CLIENT_TIMEOUT = 18.0
+    OPERATIONS = frozenset({"run", "run-with-password"})
+    CLIENT_TIMEOUT = 110.0

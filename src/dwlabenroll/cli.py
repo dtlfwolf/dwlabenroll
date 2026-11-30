@@ -31,6 +31,7 @@ class RegistryCli:
         task = commands.add_parser("task-register")
         for name in ("system", "task", "account", "python", "handler"):
             task.add_argument(f"--{name}", required=True)
+        task.add_argument("--input-kind", choices=("none", Task.SECRET_INPUT), default="none")
         commands.add_parser("task-list").add_argument("--system", required=True)
         issue = commands.add_parser("grant-issue")
         for name in ("system", "task", "request-id", "expires-at"):
@@ -48,9 +49,12 @@ class RegistryCli:
         for name in ("system", "task", "address", "source-address", "host-key"):
             target.add_argument(f"--{name}", required=True)
         commands.add_parser("gateway-target-clear").add_argument("--system", required=True)
-        request = commands.add_parser("run", help="Run an explicitly granted no-argument task")
-        for name in ("customer", "system", "task"):
-            request.add_argument(f"--{name}", required=True)
+        for command in ("run", "run-with-password"):
+            request = commands.add_parser(command)
+            for name in ("customer", "system", "task"):
+                request.add_argument(f"--{name}", required=True)
+            if command == "run-with-password":
+                request.add_argument("--password-stdin", action="store_true")
         for command in ("staff-onboard", "staff-offboard", "access-grant", "access-revoke", "access-show", "audit-list"):
             managed = commands.add_parser(command)
             managed.add_argument("--customer", required=True)
@@ -65,7 +69,8 @@ class RegistryCli:
             repository = FileRegistry(storage)
             if args.command in StaffManagement.FIELDS or args.command == "management-serve":
                 return self._staff(args, repository)
-            if args.command in {"gateway-serve", "gateway-target-set", "gateway-target-clear", "run"}:
+            if args.command in {"gateway-serve", "gateway-target-set", "gateway-target-clear",
+                                "run", "run-with-password"}:
                 return self._gateway(args, repository)
             registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
             if args.command == "system-register":
@@ -74,7 +79,7 @@ class RegistryCli:
                 result = registry.systems()
             elif args.command == "task-register":
                 result = registry.register_task(
-                    args.system, Task(args.task, args.account, args.python, args.handler)
+                    args.system, Task(args.task, args.account, args.python, args.handler, args.input_kind)
                 )
             elif args.command == "task-list":
                 result = registry.tasks(args.system)
@@ -118,14 +123,37 @@ class RegistryCli:
         if command == "gateway-serve":
             channel.serve_inherited(TaskGateway(repository, SystemIdentityDirectory(), OpenSshExecutor()))
             return 0
-        if command == "run":
+        if command in {"run", "run-with-password"}:
             fields = {name: getattr(args, name) for name in ("customer", "system", "task")}
+            if command == "run-with-password":
+                fields["password"] = RegistryCli._password(args.password_stdin)
             return RegistryCli._reply(command, RegistryCli._request(channel, command, fields))
         target = None
         if command == "gateway-target-set":
             target = GatewayTarget(args.address, args.source_address, args.host_key, args.task)
         result = GatewayTargetRegistry(repository).configure(os.geteuid(), args.system, target)
         return RegistryCli._reply(command, {"result": result})
+
+    @staticmethod
+    def _password(from_stdin: bool) -> str:
+        """Collect a temporary secret without accepting an argument or environment variable."""
+        from getpass import GetPassWarning, getpass
+        import sys
+        import warnings
+
+        if from_stdin:
+            if sys.stdin.isatty():
+                raise EnrollmentError("Use the hidden prompt for a terminal.")
+            return sys.stdin.readline(130).removesuffix("\n")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", GetPassWarning)
+                password = getpass("Temporary account password: ")
+                if password != getpass("Confirm temporary password: "):
+                    raise EnrollmentError("Passwords did not match.")
+                return password
+        except (GetPassWarning, EOFError, KeyboardInterrupt):
+            raise EnrollmentError("A controlling terminal is required for hidden input.") from None
 
     @staticmethod
     def _request(channel: LocalChannel, command: str, fields: dict) -> dict:

@@ -127,8 +127,9 @@ followed by the outcome. A lone admission means the outcome is unknown, not that
 the task should be retried. Revocation blocks new requests, not work already
 admitted. `sudo dwlabenroll gateway-target-clear --system example-site` disables
 new gateway requests for that target without touching customer consent.
-This interface does not accept task arguments, usernames, passwords, or SSH
-options. It is not a Checkmk account provisioning or password interface.
+The ordinary `run` operation accepts no task arguments, usernames,
+passwords, or SSH options. Typed task input, described below, is a
+separate opt-in protocol; the enrollment product never configures Checkmk.
 
 ## Install the Target Authorization
 
@@ -147,10 +148,12 @@ Verify the SSH host key against a fingerprint obtained through a trusted
 channel before connecting. Use the issued identity to connect to the
 dedicated account and request exactly `example.status`. An empty request,
 other command or arguments are denied. The target runs the fixed handler as
-that account, without stdin or inherited caller environment. OpenSSH policy
+that account, without inherited caller environment. Ordinary tasks receive
+no stdin. OpenSSH policy
 must not override the forced command or relax forwarding restrictions. Use
 the product's own reviewed privilege boundary if a task needs elevation.
-There is no privileged handler or customer-host login in this drop.
+The enrollment deployment does not install a privileged handler or grant
+customer-host login.
 
 ## Revoke or Remove
 
@@ -175,3 +178,16 @@ or an account's real authorized keys. Run with the installed interpreter:
 ```sh
 sudo /path/to/enroll-venv/bin/python -I tests/ssh_acceptance.py --account TEST_ACCOUNT
 ```
+### Typed task input (0.4.0)
+
+Ordinary `run` tasks still receive no stdin. A root-registered task can
+declare `--input-kind operator-password-v1`. Its forced command accepts
+only that task name and a bounded stdin frame, not extra SSH arguments.
+Authorized operators use `run-with-password --customer ID --system ID
+--task TASK`; the temporary password is prompted for with echo disabled.
+For unattended use, `--password-stdin` reads one bounded line from a
+private pipe. The provider gateway supplies the operator name from the
+Unix peer UID and uses a verified pinned SSH host key. The payload and
+temporary password are not included in the registry, invocation
+arguments, environment, command output, or audit events. This protocol
+does not grant shell access or modify target application authorization.

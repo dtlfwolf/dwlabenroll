@@ -81,18 +81,23 @@ class Policy:
 
 @dataclass(frozen=True)
 class Task:
-    """An installed product-owned handler, invoked without caller arguments."""
+    """An installed handler with fixed arguments and optional bounded input."""
 
     name: str
     account: str
     python: str
     handler: str
+    input_kind: str = "none"
+
+    SECRET_INPUT = "operator-password-v1"
 
     def __post_init__(self) -> None:
         Policy.operation(self.name)
         Policy.account(self.account)
         Policy.executable(self.python)
         Policy.executable(self.handler)
+        if self.input_kind not in {"none", self.SECRET_INPUT}:
+            raise EnrollmentError("Unsupported task input protocol.")
         if self.python == self.handler:
             raise EnrollmentError("The task handler must differ from the Python interpreter.")
 
@@ -100,8 +105,9 @@ class Task:
         """Render a public authorized_keys entry for the named OS account."""
         deadline = Policy.timestamp(expiry).strftime("%Y%m%d%H%M%SZ")
         Policy.identifier(grant_id)
+        protocol = "" if self.input_kind == "none" else f" {self.input_kind}"
         return (
             f'restrict,expiry-time="{deadline}",command="{self.python} -I -m dwlabenroll.dispatch '
-            f'{grant_id} {self.name} {self.account} {self.handler}" '
+            f'{grant_id} {self.name} {self.account} {self.handler}{protocol}" '
             f'{Policy.public_key(key)} dwlabenroll-{grant_id}'
         )
