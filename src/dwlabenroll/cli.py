@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 
 from .domain import EnrollmentError, Task
-from .management import ManagementChannel
+from .gateway import GatewayTarget, GatewayTargetRegistry, OpenSshExecutor, TaskGateway
+from .management import GatewayChannel, LocalChannel, ManagementChannel
 from .registry import EnrollmentRegistry
 from .staff import StaffManagement, SystemIdentityDirectory
 from .storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
@@ -42,6 +43,14 @@ class RegistryCli:
         scope.add_argument("--customer", action="append", dest="customers")
         scope.add_argument("--clear", action="store_true")
         commands.add_parser("management-serve", help=argparse.SUPPRESS)
+        commands.add_parser("gateway-serve", help=argparse.SUPPRESS)
+        target = commands.add_parser("gateway-target-set", help="Pin a satellite target and task (local root only)")
+        for name in ("system", "task", "address", "source-address", "host-key"):
+            target.add_argument(f"--{name}", required=True)
+        commands.add_parser("gateway-target-clear").add_argument("--system", required=True)
+        request = commands.add_parser("run", help="Run an explicitly granted no-argument task")
+        for name in ("customer", "system", "task"):
+            request.add_argument(f"--{name}", required=True)
         for command in ("staff-onboard", "staff-offboard", "access-grant", "access-revoke", "access-show", "audit-list"):
             managed = commands.add_parser(command)
             managed.add_argument("--customer", required=True)
@@ -56,6 +65,8 @@ class RegistryCli:
             repository = FileRegistry(storage)
             if args.command in StaffManagement.FIELDS or args.command == "management-serve":
                 return self._staff(args, repository)
+            if args.command in {"gateway-serve", "gateway-target-set", "gateway-target-clear", "run"}:
+                return self._gateway(args, repository)
             registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
             if args.command == "system-register":
                 result = registry.register_system(args.system, args.customer)
@@ -97,10 +108,34 @@ class RegistryCli:
             )
         else:
             fields = {name: getattr(args, name) for name in StaffManagement.FIELDS[command]}
-            try:
-                reply = channel.request(command, fields)
-            except (OSError, ValueError, RecursionError):
-                raise EnrollmentError("Cannot reach the local enrollment management service.") from None
+            reply = RegistryCli._request(channel, command, fields)
+        return RegistryCli._reply(command, reply)
+
+    @staticmethod
+    def _gateway(args: argparse.Namespace, repository: FileRegistry) -> int:
+        command = args.command
+        channel = GatewayChannel()
+        if command == "gateway-serve":
+            channel.serve_inherited(TaskGateway(repository, SystemIdentityDirectory(), OpenSshExecutor()))
+            return 0
+        if command == "run":
+            fields = {name: getattr(args, name) for name in ("customer", "system", "task")}
+            return RegistryCli._reply(command, RegistryCli._request(channel, command, fields))
+        target = None
+        if command == "gateway-target-set":
+            target = GatewayTarget(args.address, args.source_address, args.host_key, args.task)
+        result = GatewayTargetRegistry(repository).configure(os.geteuid(), args.system, target)
+        return RegistryCli._reply(command, {"result": result})
+
+    @staticmethod
+    def _request(channel: LocalChannel, command: str, fields: dict) -> dict:
+        try:
+            return channel.request(command, fields)
+        except (OSError, ValueError, RecursionError):
+            raise EnrollmentError("Cannot reach the requested local enrollment service.") from None
+
+    @staticmethod
+    def _reply(command: str, reply: dict) -> int:
         if "error" in reply:
             logging.error("dwlabenroll %s request=%s: %s", command, reply.get("request_id", "-"), reply["error"])
             return 1

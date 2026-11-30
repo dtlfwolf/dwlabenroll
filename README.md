@@ -1,8 +1,9 @@
 # DW-Lab Enrollment Registry
 
 A Linux local registry and OpenSSH target dispatcher for named task grants.
-Version 0.2.0 adds local provider staff-policy management, not task execution
-on behalf of staff. No web service, CMK dependency, remote package installation
+Versions 0.2.0 and 0.3.0 add local provider staff-policy management and
+execution of explicitly enabled no-argument tasks through separate Unix sockets.
+No web service, CMK dependency, remote package installation
 or automatic host-key enrollment. Key grant creation still requires access as
 the OS identity owning the central registry.
 
@@ -95,6 +96,39 @@ ID. `audit-list` returns the last 100 events for the selected customer;
 OS-level refusals to connect to the socket do not reach the application audit.
 The staff management socket never runs an SSH task or exposes keys. It cannot
 override the satellite owner's consent or manage any employee's passwords.
+
+## Run an Approved Task (0.3.0)
+
+An administrator binds a registered satellite to one registered, no-argument
+task and pins that satellite's Ed25519 SSH host key. Obtain the public key
+from an authenticated administrator or trusted satellite console and verify its
+fingerprint through a trusted channel. Do not enroll a key from an unauthenticated
+network scan. Pass only the `ssh-ed25519 BASE64` fields, not its comment.
+
+```sh
+sudo dwlabenroll gateway-target-set --system example-site --task example.status \
+  --address "$SATELLITE_VPN_IPV4" --source-address "$PROVIDER_VPN_IPV4" \
+  --host-key "$VERIFIED_HOST_KEY"
+sudo systemctl enable --now dwlabenroll-gateway.socket
+dwlabenroll run --customer example-customer --system example-site --task example.status
+```
+
+Run the last command as the named provider operator, not via sudo. It needs
+a current OS operator membership, a staff grant for this customer, system, and
+task, and a current provider key grant. The worker connects directly to IPv4
+port 22 from the configured VPN source. If the satellite address or verified
+host key changes, a provider administrator must update the pin. The target still
+enforces local consent. A failed SSH connection or authentication does not by
+itself indicate customer suspension.
+
+The gateway returns a request ID and completion status, never SSH output or
+keys. Audit records include denials and a durable admission event before SSH,
+followed by the outcome. A lone admission means the outcome is unknown, not that
+the task should be retried. Revocation blocks new requests, not work already
+admitted. `sudo dwlabenroll gateway-target-clear --system example-site` disables
+new gateway requests for that target without touching customer consent.
+This interface does not accept task arguments, usernames, passwords, or SSH
+options. It is not a Checkmk account provisioning or password interface.
 
 ## Install the Target Authorization
 

@@ -161,7 +161,7 @@ class StaffManagement:
         if not systems:
             raise EnrollmentError("Unknown customer.")
         if operation == "audit-list":
-            events = [event for event in state["audit"] if event.get("category") == "staff-management"
+            events = [event for event in state["audit"] if event.get("category") in {"staff-management", "task-gateway"}
                       and event.get("customer") == customer]
             return {"customer": customer, "events": events[-100:]}
         user = self._user(fields["user"])
