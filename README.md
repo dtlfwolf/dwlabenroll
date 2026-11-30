@@ -1,9 +1,10 @@
 # DW-Lab Enrollment Registry
 
-First drop: a Linux local CLI and an OpenSSH target dispatcher for named task
-grants. No web service, CMK dependency, remote package installation or automatic
-host-key enrollment. Grant creation requires access as the OS identity owning
-the central registry; there is no built-in multi-user delegation in 0.1.0.
+A Linux local registry and OpenSSH target dispatcher for named task grants.
+Version 0.2.0 adds local provider staff-policy management, not task execution
+on behalf of staff. No web service, CMK dependency, remote package installation
+or automatic host-key enrollment. Key grant creation still requires access as
+the OS identity owning the central registry.
 
 ## Install
 
@@ -49,6 +50,51 @@ The metadata file contains audit events and public keys, not private keys.
 On an unclean interruption during issuance, there can be an unreferenced
 private key directory. Do not distribute it or adopt it. Review such
 directories against the registry with all issuers stopped before cleanup.
+
+## Manage Provider Staff (0.2.0)
+
+On the provider server, create named OS accounts through the existing identity
+system. Group `dwlab-enroll-managers` is eligible to manage staff policies;
+`dwlab-enroll-operators` is eligible for operator access. Use the optional
+management socket from `dwlab-enroll-deploy`; neither group gets registry file
+access. Register at least one system for each customer before defining
+its manager scope. The provider administrator (local root) sets or replaces the
+entire scope, and `--clear` removes it:
+
+```sh
+sudo dwlabenroll manager-set --user dana --customer example-customer
+```
+
+As the assigned manager, without sudo:
+
+```sh
+dwlabenroll staff-onboard --customer example-customer --user alex
+dwlabenroll access-grant --customer example-customer --user alex \
+  --system example-site --task example.status
+dwlabenroll access-show --customer example-customer --user alex
+dwlabenroll access-revoke --customer example-customer --user alex \
+  --system example-site --task example.status
+dwlabenroll audit-list --customer example-customer
+```
+
+Managers cannot grant themselves access or assign other managers. Group
+membership alone does not grant a customer scope. `--system ALL` operates on
+the current systems of exactly one customer (up to 100), never future systems.
+Granting to a set is all or nothing: every system must already define the
+selected task. `staff-offboard --customer CUSTOMER --user USER` removes all
+of that account's grants for the customer. Offboard a departing account and
+clear any manager scope before retiring or reusing its OS identity. A changed
+UID does not inherit the old account's grant; membership is read from NSS on
+each request, subject to directory caching.
+
+`access-show` distinguishes stored grants from those currently eligible in
+the provider policy. It does not imply that a customer has accepted the service
+or that a usable satellite key exists. Allowed and denied requests reaching the
+service are recorded with the verified UID, action, target, result, and request
+ID. `audit-list` returns the last 100 events for the selected customer;
+OS-level refusals to connect to the socket do not reach the application audit.
+The staff management socket never runs an SSH task or exposes keys. It cannot
+override the satellite owner's consent or manage any employee's passwords.
 
 ## Install the Target Authorization
 

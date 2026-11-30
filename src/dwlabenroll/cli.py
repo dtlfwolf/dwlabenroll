@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 
 from .domain import EnrollmentError, Task
+from .management import ManagementChannel
 from .registry import EnrollmentRegistry
+from .staff import StaffManagement, SystemIdentityDirectory
 from .storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
 
 
@@ -33,10 +36,27 @@ class RegistryCli:
             issue.add_argument(f"--{name}", required=True)
         commands.add_parser("grant-list").add_argument("--system", required=True)
         commands.add_parser("grant-revoke").add_argument("--grant-id", required=True)
+        manager = commands.add_parser("manager-set", help="Assign manager scopes (local root only)")
+        manager.add_argument("--user", required=True)
+        scope = manager.add_mutually_exclusive_group(required=True)
+        scope.add_argument("--customer", action="append", dest="customers")
+        scope.add_argument("--clear", action="store_true")
+        commands.add_parser("management-serve", help=argparse.SUPPRESS)
+        for command in ("staff-onboard", "staff-offboard", "access-grant", "access-revoke", "access-show", "audit-list"):
+            managed = commands.add_parser(command)
+            managed.add_argument("--customer", required=True)
+            if command != "audit-list":
+                managed.add_argument("--user", required=True)
+            if command in {"access-grant", "access-revoke"}:
+                managed.add_argument("--system", required=True)
+                managed.add_argument("--task", required=True)
         args = parser.parse_args(argv)
         try:
             storage = PrivateStorage(args.state_dir)
-            registry = EnrollmentRegistry(FileRegistry(storage), OpenSshKeyIssuer(storage))
+            repository = FileRegistry(storage)
+            if args.command in StaffManagement.FIELDS or args.command == "management-serve":
+                return self._staff(args, repository)
+            registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
             if args.command == "system-register":
                 result = registry.register_system(args.system, args.customer)
             elif args.command == "system-list":
@@ -60,6 +80,31 @@ class RegistryCli:
             logging.error("dwlabenroll %s: registry storage error or invalid state.", args.command)
             return 1
         print(json.dumps(result, sort_keys=True))
+        return 0
+
+    @staticmethod
+    def _staff(args: argparse.Namespace, repository: FileRegistry) -> int:
+        command = args.command
+        channel = ManagementChannel()
+        if command == "management-serve":
+            channel.serve_inherited(StaffManagement(repository, SystemIdentityDirectory()))
+            return 0
+        if command == "manager-set":
+            if os.geteuid() != 0:
+                raise EnrollmentError("Only local root can assign manager scopes.")
+            reply = StaffManagement(repository, SystemIdentityDirectory()).process(
+                0, command, {"user": args.user, "customers": args.customers or []},
+            )
+        else:
+            fields = {name: getattr(args, name) for name in StaffManagement.FIELDS[command]}
+            try:
+                reply = channel.request(command, fields)
+            except (OSError, ValueError, RecursionError):
+                raise EnrollmentError("Cannot reach the local enrollment management service.") from None
+        if "error" in reply:
+            logging.error("dwlabenroll %s request=%s: %s", command, reply.get("request_id", "-"), reply["error"])
+            return 1
+        print(json.dumps(reply, sort_keys=True))
         return 0
 
 
