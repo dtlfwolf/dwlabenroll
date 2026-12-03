@@ -1,4 +1,4 @@
-"""Local registry CLI. Only public grant material is written to stdout."""
+"""Local registry CLI. Only root's private bootstrap operation emits a secret."""
 
 from __future__ import annotations
 
@@ -7,11 +7,15 @@ import grp
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 from .domain import EnrollmentError, Task
-from .gateway import GatewayTarget, GatewayTargetRegistry, OpenSshExecutor, TaskGateway
+from .gateway import GatewayTarget, GatewayTargetRegistry
+from .host_proof import HostProof, ProductScope
 from .management import GatewayChannel, LocalChannel, ManagementChannel
+from .onboarding import OrderOnboarding
+from .product_registry import ProductGateway, ProductRegistries
 from .provider_policy import ProviderPolicyRegistry, ProviderRolePolicy
 from .registry import EnrollmentRegistry
 from .staff import StaffManagement, SystemIdentityDirectory
@@ -25,7 +29,19 @@ class RegistryCli:
         """Run a local operation and return its CLI exit status."""
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/dwlabenroll"))
+        parser.add_argument("--provider", help="Provider ID for product-scoped requests (default: dwlab)")
+        parser.add_argument("--product", help="Product ID for product-scoped requests")
         commands = parser.add_subparsers(dest="command", required=True)
+        commands.add_parser("product-groups")
+        commands.add_parser("product-policy-init")
+        prepare = commands.add_parser("order-host-prepare")
+        prepare.add_argument("--customer", required=True)
+        prepare.add_argument("--source-address", required=True)
+        prepare.add_argument("--task-role", action="append", required=True)
+        confirm = commands.add_parser("order-host-confirm")
+        confirm.add_argument("--customer", required=True)
+        confirm.add_argument("--address", required=True)
+        commands.add_parser("order-host-show").add_argument("--customer", required=True)
         system = commands.add_parser("system-register")
         system.add_argument("--system", required=True)
         system.add_argument("--customer", required=True)
@@ -81,15 +97,35 @@ class RegistryCli:
                 managed.add_argument("--task", required=True)
         args = parser.parse_args(argv)
         try:
+            scope = self._scope(args)
             storage = PrivateStorage(args.state_dir)
             repository = FileRegistry(storage)
+            if args.command == "product-groups":
+                print(json.dumps(self._groups(scope), sort_keys=True))
+                return 0
+            if scope and args.command not in {"run", "run-with-password"}:
+                supported = {
+                    "product-policy-init", "order-host-prepare", "order-host-confirm", "order-host-show",
+                    "system-register", "system-list", "customer-register", "task-register",
+                    "task-list", "grant-issue", "grant-list", "grant-revoke", "audit-list",
+                }
+                if args.command not in supported or os.geteuid() != 0:
+                    raise EnrollmentError("Unsupported or unauthorized product configuration command.")
+                repository = ProductRegistries(args.state_dir).open(
+                    scope, create=args.command == "product-policy-init",
+                )
+                storage = repository.storage
             if args.command in StaffManagement.FIELDS or args.command == "management-serve":
                 return self._staff(args, repository)
             if args.command in {"gateway-serve", "gateway-target-set", "gateway-target-clear",
                                 "order-target-set", "order-target-clear", "run", "run-with-password"}:
-                return self._gateway(args, repository)
+                return self._gateway(args, repository, scope)
             registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
-            if args.command == "provider-policy-enable":
+            if args.command == "product-policy-init":
+                result = self._enable_groups(repository, **self._groups(scope))
+            elif args.command in {"order-host-prepare", "order-host-confirm", "order-host-show"}:
+                result = self._onboard(args, repository, scope)
+            elif args.command == "provider-policy-enable":
                 result = self._enable_policy(args, repository)
             elif args.command == "system-register":
                 result = registry.register_system(args.system, args.customer)
@@ -119,6 +155,35 @@ class RegistryCli:
         return 0
 
     @staticmethod
+    def _scope(args: argparse.Namespace) -> ProductScope | None:
+        if args.provider is not None and args.product is None:
+            raise EnrollmentError("--provider requires --product.")
+        return ProductScope(args.provider or "dwlab", args.product) if args.product is not None else None
+
+    @staticmethod
+    def _groups(scope: ProductScope | None) -> dict[str, str]:
+        if scope is None:
+            raise EnrollmentError("Specify --product for product provisioning.")
+        return {"operator_group": scope.group("operators"), "admin_group": scope.group("admins")}
+
+    @staticmethod
+    def _onboard(args: argparse.Namespace, repository: FileRegistry, scope: ProductScope | None) -> dict:
+        if scope is None or os.geteuid() != 0:
+            raise EnrollmentError("Host onboarding requires a product scope and root.")
+        onboarding = OrderOnboarding(repository, scope)
+        if args.command == "order-host-show":
+            return onboarding.show(0, args.customer)
+        if args.command == "order-host-prepare":
+            tasks = dict(item.split("=", 1) for item in args.task_role)
+            if len(tasks) != len(args.task_role):
+                raise EnrollmentError("Duplicate task role.")
+            return onboarding.prepare(0, args.customer, tasks, args.source_address)
+        proof = sys.stdin.buffer.read(HostProof.MAX_BYTES + 1)
+        if len(proof) > HostProof.MAX_BYTES:
+            raise EnrollmentError("Satellite host proof is too large.")
+        return onboarding.confirm(0, args.customer, args.address, json.loads(proof))
+
+    @staticmethod
     def _order_or_system(parser: argparse.ArgumentParser) -> None:
         selector = parser.add_mutually_exclusive_group(required=True)
         selector.add_argument("--customer")
@@ -130,10 +195,14 @@ class RegistryCli:
 
     @staticmethod
     def _enable_policy(args: argparse.Namespace, repository: FileRegistry) -> dict:
+        return RegistryCli._enable_groups(repository, args.operator_group, args.admin_group)
+
+    @staticmethod
+    def _enable_groups(repository: FileRegistry, operator_group: str, admin_group: str) -> dict:
         uid = os.geteuid()
         if uid != 0:
             raise EnrollmentError("Only provider root can configure the provider role policy.")
-        policy = ProviderRolePolicy(args.operator_group, args.admin_group)
+        policy = ProviderRolePolicy(operator_group, admin_group)
         try:
             operator_group = grp.getgrnam(policy.operator_group)
             admin_group = grp.getgrnam(policy.admin_group)
@@ -166,14 +235,27 @@ class RegistryCli:
         return RegistryCli._reply(command, reply)
 
     @staticmethod
-    def _gateway(args: argparse.Namespace, repository: FileRegistry) -> int:
+    def _gateway(args: argparse.Namespace, repository: FileRegistry, scope: ProductScope | None) -> int:
         command = args.command
         channel = GatewayChannel()
         if command == "gateway-serve":
-            channel.serve_inherited(TaskGateway(repository, SystemIdentityDirectory(), OpenSshExecutor()))
+            channel.serve_inherited(ProductGateway(repository))
             return 0
         if command in {"run", "run-with-password"}:
             fields = {"customer": args.customer, "task": args.task}
+            if scope:
+                fields.update(provider=scope.provider, product=scope.product)
+                gids = set(os.getgroups()) | {os.getegid()}
+                for role in ("admins", "operators"):
+                    group = scope.group(role)
+                    try:
+                        if grp.getgrnam(group).gr_gid in gids:
+                            channel.SOCKET = f"/run/dwlabenroll-gateway-{group}.sock"
+                            break
+                    except KeyError:
+                        continue
+                else:
+                    raise EnrollmentError("No current product role group in this login session.")
             if args.system is not None:
                 fields["system"] = args.system
             if command == "run-with-password":

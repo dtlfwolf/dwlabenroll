@@ -52,7 +52,44 @@ On an unclean interruption during issuance, there can be an unreferenced
 private key directory. Do not distribute it or adopt it. Review such
 directories against the registry with all issuers stopped before cleanup.
 
-## Provider Roles by Customer Order (0.5.0)
+## Product-Scoped Onboarding (0.6.0)
+
+Use `--provider dwlab --product cmk` (before the subcommand) to select a
+product. Each provider/product has separate orders, private keys, audit
+records, and derived `<provider>-<product>-operators` and
+`<provider>-<product>-admins` groups. IDs may contain lowercase letters,
+digits and underscores, start with a letter, and must fit the derived OS
+group name limit. The older unscoped registry is not migrated or granted
+access to any product automatically.
+
+The deployment installer provides `dwlabenroll-enable-product PROVIDER PRODUCT`,
+which prepares the two groups, the policy, and their local sockets. Product
+setup calls it once. Product generators register the order and tasks, issue
+normal task-key grants, and call root-only `order-host-prepare` with the
+minimum role for each task and the provider VPN source address. This
+operation returns a secret on stdout: capture it into a private file, do not
+log it or include it in container images.
+
+The satellite installer keeps its own SSH host key on customer storage.
+It presents a public, order-authenticated proof, not the bootstrap secret.
+The product's trusted VPN connection callback supplies the assigned
+address and submits the proof over stdin to `order-host-confirm`. A valid
+proof pins the key. A subsequent connection can refresh the address but
+cannot replace that key. Inspect status with `order-host-show --customer ORDER`.
+No manual host pin or generic network command is exposed in product mode.
+Full key replacement requires a separately reviewed re-enrollment; an
+unexpected replacement is not silently trusted.
+
+Example request as a named member of the product group:
+
+```bash
+dwlabenroll --product cmk run --customer tcom-hamburg --task cmk.enrollment-check
+```
+
+An authenticated host binding does not grant consent. Customer authorization
+and a current key grant are still enforced when the task runs.
+
+## Unscoped Provider Roles by Customer Order (0.5.0)
 
 In provider-role mode, one customer order names one satellite. For example,
 `tcom-hamburg` and `tcom-berlin` are independent orders with independent
