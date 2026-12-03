@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from dwlabenroll.cli import RegistryCli
 from dwlabenroll.domain import EnrollmentError, Task
 from dwlabenroll.host_proof import HostProof, ProductScope
 from dwlabenroll.onboarding import OrderOnboarding
@@ -18,6 +19,20 @@ from dwlabenroll.storage import OpenSshKeyIssuer
 
 CUSTOMER = "tcom"
 TASK = "site.status"
+
+
+def test_product_manager_group_is_advertised_but_not_authorized(capsys):
+    assert RegistryCli().run(["--provider", "example", "--product", "cmk", "product-groups"]) == 0
+    groups = json.loads(capsys.readouterr().out)
+    assert groups == {
+        "operator_group": "example-cmk-operators",
+        "admin_group": "example-cmk-admins",
+        "manager_group": "example-cmk-managers",
+    }
+    policy = ProviderRolePolicy(groups["operator_group"], groups["admin_group"])
+    for role in ProviderRolePolicy.ROLES:
+        with pytest.raises(EnrollmentError, match="role does not permit"):
+            policy.authorize(frozenset({groups["manager_group"]}), role)
 
 
 def public_key(value: int) -> str:

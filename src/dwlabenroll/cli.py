@@ -122,7 +122,8 @@ class RegistryCli:
                 return self._gateway(args, repository, scope)
             registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
             if args.command == "product-policy-init":
-                result = self._enable_groups(repository, **self._groups(scope))
+                groups = self._groups(scope)
+                result = self._enable_groups(repository, groups["operator_group"], groups["admin_group"])
             elif args.command in {"order-host-prepare", "order-host-confirm", "order-host-show"}:
                 result = self._onboard(args, repository, scope)
             elif args.command == "provider-policy-enable":
@@ -164,7 +165,11 @@ class RegistryCli:
     def _groups(scope: ProductScope | None) -> dict[str, str]:
         if scope is None:
             raise EnrollmentError("Specify --product for product provisioning.")
-        return {"operator_group": scope.group("operators"), "admin_group": scope.group("admins")}
+        return {
+            "operator_group": scope.group("operators"),
+            "admin_group": scope.group("admins"),
+            "manager_group": scope.group("managers"),
+        }
 
     @staticmethod
     def _onboard(args: argparse.Namespace, repository: FileRegistry, scope: ProductScope | None) -> dict:

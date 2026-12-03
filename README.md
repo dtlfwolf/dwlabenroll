@@ -57,13 +57,16 @@ directories against the registry with all issuers stopped before cleanup.
 Use `--provider dwlab --product cmk` (before the subcommand) to select a
 product. Each provider/product has separate orders, private keys, audit
 records, and derived `<provider>-<product>-operators` and
-`<provider>-<product>-admins` groups. IDs may contain lowercase letters,
+`<provider>-<product>-admins` groups. Since 0.7.0 setup also reserves
+`<provider>-<product>-managers`. Membership in the manager group does
+not authorize tasks or policy changes; policy management remains root-only.
+IDs may contain lowercase letters,
 digits and underscores, start with a letter, and must fit the derived OS
 group name limit. The older unscoped registry is not migrated or granted
 access to any product automatically.
 
 The deployment installer provides `dwlabenroll-enable-product PROVIDER PRODUCT`,
-which prepares the two groups, the policy, and their local sockets. Product
+which prepares the product groups, policy, and operator/admin sockets. Product
 setup calls it once. Product generators register the order and tasks, issue
 normal task-key grants, and call root-only `order-host-prepare` with the
 minimum role for each task and the provider VPN source address. This
