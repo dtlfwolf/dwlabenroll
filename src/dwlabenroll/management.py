@@ -11,6 +11,8 @@ import time
 from typing import Protocol
 
 from .domain import EnrollmentError
+from .host_proof import ProductScope
+from .product_staff import ProductStaffManagement
 from .staff import StaffManagement
 
 
@@ -119,3 +121,15 @@ class GatewayChannel(LocalChannel):
     SOCKET = "/run/dwlabenroll-gateway.sock"
     OPERATIONS = frozenset({"run", "run-with-password"})
     CLIENT_TIMEOUT = 110.0
+
+
+class ProductStaffChannel(LocalChannel):
+    """Expose staff assignments over the product's separate manager socket."""
+
+    SOCKET = "product-staff"
+    OPERATIONS = frozenset(ProductStaffManagement.FIELDS)
+    CLIENT_TIMEOUT = 30.0
+
+    def __init__(self, scope: ProductScope | None = None) -> None:
+        if scope is not None:
+            self.SOCKET = f"/run/dwlabenroll-staff-{scope.group('managers')}.sock"

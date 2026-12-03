@@ -13,9 +13,10 @@ from pathlib import Path
 from .domain import EnrollmentError, Task
 from .gateway import GatewayTarget, GatewayTargetRegistry
 from .host_proof import HostProof, ProductScope
-from .management import GatewayChannel, LocalChannel, ManagementChannel
+from .management import GatewayChannel, LocalChannel, ManagementChannel, ProductStaffChannel
 from .onboarding import OrderOnboarding
 from .product_registry import ProductGateway, ProductRegistries
+from .product_staff import ProductStaffGateway, ProductStaffManagement
 from .provider_policy import ProviderPolicyRegistry, ProviderRolePolicy
 from .registry import EnrollmentRegistry
 from .staff import StaffManagement, SystemIdentityDirectory
@@ -68,6 +69,13 @@ class RegistryCli:
         scope.add_argument("--customer", action="append", dest="customers")
         scope.add_argument("--clear", action="store_true")
         commands.add_parser("management-serve", help=argparse.SUPPRESS)
+        commands.add_parser("product-staff-serve", help=argparse.SUPPRESS)
+        for operation, fields in ProductStaffManagement.FIELDS.items():
+            managed = commands.add_parser(operation)
+            if "user" in fields:
+                managed.add_argument("--user", required=True, help="Existing OS account")
+            if "role" in fields:
+                managed.add_argument("--role", required=True, choices=ProviderRolePolicy.ROLES)
         commands.add_parser("gateway-serve", help=argparse.SUPPRESS)
         target = commands.add_parser("gateway-target-set", help="Pin a satellite target and task (local root only)")
         for name in ("system", "task", "address", "source-address", "host-key"):
@@ -100,6 +108,13 @@ class RegistryCli:
             scope = self._scope(args)
             storage = PrivateStorage(args.state_dir)
             repository = FileRegistry(storage)
+            if args.command == "product-staff-serve":
+                if scope is not None:
+                    raise EnrollmentError("The staff socket service selects the request's product scope.")
+                ProductStaffChannel().serve_inherited(ProductStaffGateway(ProductRegistries(args.state_dir)))
+                return 0
+            if args.command in ProductStaffManagement.FIELDS:
+                return self._product_staff(args, scope)
             if args.command == "product-groups":
                 print(json.dumps(self._groups(scope), sort_keys=True))
                 return 0
@@ -216,6 +231,20 @@ class RegistryCli:
         if 0 in {operator_group.gr_gid, admin_group.gr_gid} or operator_group.gr_gid == admin_group.gr_gid:
             raise EnrollmentError("The provider roles must use distinct non-root OS group IDs.")
         return ProviderPolicyRegistry(repository).enable(uid, policy)
+
+    @staticmethod
+    def _product_staff(args: argparse.Namespace, scope: ProductScope | None) -> int:
+        if scope is None:
+            raise EnrollmentError("Specify --product for product staff management.")
+        command = args.command
+        fields = {name: getattr(args, name) for name in ProductStaffManagement.FIELDS[command]}
+        fields.update(provider=scope.provider, product=scope.product)
+        if os.geteuid() == 0:
+            service = ProductStaffGateway(ProductRegistries(args.state_dir))
+            reply = service.process(0, command, fields)
+        else:
+            reply = RegistryCli._request(ProductStaffChannel(scope), command, fields)
+        return RegistryCli._reply(command, reply)
 
     @staticmethod
     def _staff(args: argparse.Namespace, repository: FileRegistry) -> int:

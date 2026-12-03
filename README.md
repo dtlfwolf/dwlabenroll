@@ -57,16 +57,16 @@ directories against the registry with all issuers stopped before cleanup.
 Use `--provider dwlab --product cmk` (before the subcommand) to select a
 product. Each provider/product has separate orders, private keys, audit
 records, and derived `<provider>-<product>-operators` and
-`<provider>-<product>-admins` groups. Since 0.7.0 setup also reserves
-`<provider>-<product>-managers`. Membership in the manager group does
-not authorize tasks or policy changes; policy management remains root-only.
-IDs may contain lowercase letters,
+`<provider>-<product>-admins` groups. The separate
+`<provider>-<product>-managers` group delegates staff management as of 0.8.0.
+Managers can use the same OS identity for staff work if it is independently
+assigned an operator or admin role. IDs may contain lowercase letters,
 digits and underscores, start with a letter, and must fit the derived OS
 group name limit. The older unscoped registry is not migrated or granted
 access to any product automatically.
 
 The deployment installer provides `dwlabenroll-enable-product PROVIDER PRODUCT`,
-which prepares the product groups, policy, and operator/admin sockets. Product
+which prepares the product groups, policy, and local sockets. Product
 setup calls it once. Product generators register the order and tasks, issue
 normal task-key grants, and call root-only `order-host-prepare` with the
 minimum role for each task and the provider VPN source address. This
@@ -91,6 +91,34 @@ dwlabenroll --product cmk run --customer tcom-hamburg --task cmk.enrollment-chec
 
 An authenticated host binding does not grant consent. Customer authorization
 and a current key grant are still enforced when the task runs.
+
+### Delegate Product Staff Management (0.8.0)
+
+Root appoints managers by adding named OS users to the product's manager
+group, for example `sudo usermod -aG dwlab-cmk-managers alice`. From a new
+login, Alice runs the following as herself, without sudo:
+
+```bash
+dwlabenroll --product cmk product-staff-grant --user bob --role operator
+dwlabenroll --product cmk product-staff-show --user bob
+dwlabenroll --product cmk product-staff-revoke --user bob --role operator
+dwlabenroll --product cmk product-staff-audit
+```
+
+Managers manage supplementary membership in the operator and admin groups
+of their own product, across all of its orders. They cannot change their
+own memberships. Root or another manager can give a manager a staff role
+without creating a second OS account. The grant takes effect for task
+requests after the staff user logs in again; removing a role blocks new
+gateway calls once the OS directory reflects the change. To remove all
+staff access, revoke both roles if assigned. Existing Checkmk accounts and
+sessions are outside the scope of this operation.
+
+Creating OS users, assigning managers, changing product policy or SSH
+pins, issuing grants, and customer acceptance are not delegated. The
+commands only edit locally managed role groups via shadow-utils. They
+do not write to LDAP or change a user's primary group. Audit records
+contain the verified requester, target user, role, and result.
 
 ## Unscoped Provider Roles by Customer Order (0.5.0)
 
