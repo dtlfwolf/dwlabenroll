@@ -14,6 +14,10 @@ from .domain import EnrollmentError
 class OperatorPassword:
     """In-memory payload; never put in an audit event, argv or environment."""
 
+    MIN_LENGTH = 16
+    MAX_LENGTH = 128
+    REQUIREMENTS = f"{MIN_LENGTH}-{MAX_LENGTH} printable ASCII characters, no spaces"
+
     actor: str
     request_id: str
     password: str = field(repr=False)
@@ -22,9 +26,21 @@ class OperatorPassword:
         if not (
             isinstance(self.actor, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", self.actor)
             and isinstance(self.request_id, str) and re.fullmatch(r"[0-9a-f]{32}", self.request_id)
-            and isinstance(self.password, str) and re.fullmatch(r"[!-~]{16,128}", self.password)
         ):
             raise EnrollmentError("Invalid bounded operator credential request.")
+        self.validate_password(self.password)
+
+    @classmethod
+    def validate_password(cls, password: str) -> None:
+        """Check the shared password policy without echoing any of the input."""
+        if not isinstance(password, str):
+            raise EnrollmentError("Invalid bounded operator credential request.")
+        if len(password) < cls.MIN_LENGTH:
+            raise EnrollmentError(f"Temporary password is too short; use at least {cls.MIN_LENGTH} characters.")
+        if len(password) > cls.MAX_LENGTH:
+            raise EnrollmentError(f"Temporary password is too long; use at most {cls.MAX_LENGTH} characters.")
+        if not re.fullmatch(r"[!-~]+", password):
+            raise EnrollmentError("Temporary password must use printable ASCII characters without spaces.")
 
     def frame(self) -> bytes:
         """Serialize the one-shot input over the private pipe or pinned SSH."""

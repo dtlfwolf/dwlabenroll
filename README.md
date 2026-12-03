@@ -311,8 +311,12 @@ sudo /path/to/enroll-venv/bin/python -I tests/ssh_acceptance.py --account TEST_A
 Ordinary `run` tasks still receive no stdin. A root-registered task can
 declare `--input-kind operator-password-v1`. Its forced command accepts
 only that task name and a bounded stdin frame, not extra SSH arguments.
-Authorized operators use `run-with-password --customer ID --system ID
---task TASK`; the temporary password is prompted for with echo disabled.
+Authorized operators use `dwlabenroll --provider PROVIDER --product PRODUCT
+run-with-password --customer ORDER --task TASK`. Supply `--system` only
+with a legacy unscoped policy. The temporary password is prompted for
+with echo disabled. It must contain 16-128 printable ASCII characters
+without spaces. The CLI explains any violation before asking for
+confirmation, and the gateway applies the same checks to direct requests.
 For unattended use, `--password-stdin` reads one bounded line from a
 private pipe. The provider gateway supplies the operator name from the
 Unix peer UID and uses a verified pinned SSH host key. The payload and

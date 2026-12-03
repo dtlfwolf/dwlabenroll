@@ -21,6 +21,7 @@ from .provider_policy import ProviderPolicyRegistry, ProviderRolePolicy
 from .registry import EnrollmentRegistry
 from .staff import StaffManagement, SystemIdentityDirectory
 from .storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
+from .task_input import OperatorPassword
 
 
 class RegistryCli:
@@ -89,7 +90,9 @@ class RegistryCli:
         clear.add_argument("--customer", required=True)
         clear.add_argument("--task", required=True)
         for command in ("run", "run-with-password"):
-            request = commands.add_parser(command)
+            epilog = (f"Temporary password: {OperatorPassword.REQUIREMENTS}."
+                      if command == "run-with-password" else None)
+            request = commands.add_parser(command, epilog=epilog)
             for name in ("customer", "task"):
                 request.add_argument(f"--{name}", required=True)
             request.add_argument("--system", help="Legacy policy only")
@@ -315,11 +318,14 @@ class RegistryCli:
         if from_stdin:
             if sys.stdin.isatty():
                 raise EnrollmentError("Use the hidden prompt for a terminal.")
-            return sys.stdin.readline(130).removesuffix("\n")
+            password = sys.stdin.readline(OperatorPassword.MAX_LENGTH + 2).removesuffix("\n")
+            OperatorPassword.validate_password(password)
+            return password
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", GetPassWarning)
-                password = getpass("Temporary account password: ")
+                password = getpass(f"Temporary account password ({OperatorPassword.REQUIREMENTS}): ")
+                OperatorPassword.validate_password(password)
                 if password != getpass("Confirm temporary password: "):
                     raise EnrollmentError("Passwords did not match.")
                 return password

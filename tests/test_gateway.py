@@ -194,6 +194,24 @@ def test_typed_gateway_uses_verified_identity_never_persists_secret(gateway):
         assert secret not in str(state)
 
 
+def test_typed_gateway_explains_invalid_password_without_executing_or_logging_it(gateway):
+    secret = "test-only with spaces"
+    with gateway.store.locked() as state:
+        state["tasks"]["sat-a"][TASK]["input_kind"] = Task.SECRET_INPUT
+        gateway.store.save(state)
+
+    reply = gateway.gateway.process(1003, "run-with-password", {**REQUEST, "password": secret})
+
+    assert reply["error"] == "Temporary password must use printable ASCII characters without spaces."
+    assert not gateway.calls
+    with gateway.store.locked() as state:
+        event = state["audit"][-1]
+        assert event["request_id"] == reply["request_id"]
+        assert event["result"] == "denied"
+        assert event["reason"] == reply["error"]
+        assert secret not in str(state)
+
+
 PROVIDER = ProviderRolePolicy("dwlab-operators", "dwlab-admins")
 ORDER_REQUEST = {"customer": "alpha", "task": TASK}
 ADMIN_TASK = "monitoring.configure"
