@@ -12,6 +12,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .domain import EnrollmentError, Policy
+from .provider_policy import ProviderRolePolicy
 from .storage import FileRegistry
 
 
@@ -43,10 +44,9 @@ class SystemIdentityDirectory:
     def _identity(account: pwd.struct_passwd) -> StaffIdentity:
         group_ids = os.getgrouplist(account.pw_name, account.pw_gid)
         groups = set()
-        for name in (MANAGERS, OPERATORS):
+        for gid in group_ids:
             try:
-                if grp.getgrnam(name).gr_gid in group_ids:
-                    groups.add(name)
+                groups.add(grp.getgrgid(gid).gr_name)
             except KeyError:
                 continue
         return StaffIdentity(account.pw_name, account.pw_uid, frozenset(groups))
@@ -94,16 +94,15 @@ class StaffManagement:
                         event[key] = value
                 if operation not in self.FIELDS or set(fields) != self.FIELDS[operation]:
                     raise EnrollmentError("Unsupported management request.")
-                if uid == 0:
-                    actor = StaffIdentity("root", 0, frozenset())
-                else:
-                    actor = self._directory.by_uid(uid)
-                    if actor.uid == uid:
-                        event["actor"] = actor.name
-                    if actor.uid != uid or MANAGERS not in actor.groups:
-                        raise EnrollmentError("Enrollment manager role required.")
-                event["actor"] = actor.name
-                policy = state.setdefault("staff_policy", {"managers": {}, "customers": {}})
+                actor = StaffIdentity("root", 0, frozenset()) if uid == 0 else self._directory.by_uid(uid)
+                if actor.uid == uid:
+                    event["actor"] = actor.name
+                role_mode = ProviderRolePolicy.STATE_KEY in state
+                if role_mode and (uid != 0 or operation != "audit-list"):
+                    raise EnrollmentError("Provider-role mode permits only root audit access here.")
+                if uid != 0 and (actor.uid != uid or MANAGERS not in actor.groups):
+                    raise EnrollmentError("Enrollment manager role required.")
+                policy = {} if role_mode else state.setdefault("staff_policy", {"managers": {}, "customers": {}})
                 if operation == "manager-set":
                     if actor.uid != 0:
                         raise EnrollmentError("Only the provider administrator can assign manager scopes.")
@@ -154,9 +153,10 @@ class StaffManagement:
 
     def _manage(self, state: dict, policy: dict, actor: StaffIdentity, operation: str, fields: dict) -> dict:
         customer = Policy.identifier(fields["customer"])
-        scope = policy["managers"].get(actor.name, {})
-        if actor.uid != 0 and (scope.get("uid") != actor.uid or customer not in scope.get("customers", [])):
-            raise EnrollmentError("Customer is outside this manager's scope.")
+        if actor.uid != 0:
+            scope = policy["managers"].get(actor.name, {})
+            if scope.get("uid") != actor.uid or customer not in scope.get("customers", []):
+                raise EnrollmentError("Customer is outside this manager's scope.")
         systems = self._systems(state, customer)
         if not systems:
             raise EnrollmentError("Unknown customer.")

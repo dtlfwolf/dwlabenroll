@@ -4,11 +4,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import stat
+from types import SimpleNamespace
 
 import pytest
 
 from dwlabenroll.cli import RegistryCli
 from dwlabenroll.domain import EnrollmentError, Task
+from dwlabenroll.management import GatewayChannel
 from dwlabenroll.registry import EnrollmentRegistry
 from dwlabenroll.storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
 
@@ -134,3 +136,44 @@ def test_public_cli_lifecycle(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == "revoked-central"
     assert cli.run(prefix + ["grant-list", "--system", "site"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["target_removal_verified"] is False
+
+
+def test_customer_cli_resolves_existing_order_without_needing_system_id(approved, capsys):
+    _, root, _ = approved
+    prefix = ["--state-dir", str(root)]
+    cli = RegistryCli()
+    assert cli.run(prefix + ["customer-register", "--customer", "customer-one"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"system": "site-one", "customer": "customer-one"}
+    assert cli.run(prefix + ["task-list", "--customer", "customer-one"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "backup.status"
+
+
+def test_provider_policy_cli_requires_root_and_distinct_existing_groups(approved, monkeypatch, capsys):
+    from dwlabenroll import cli as module
+
+    _, root, _ = approved
+    prefix = ["--state-dir", str(root)]
+    args = prefix + ["provider-policy-enable", "--operator-group", "role-ops", "--admin-group", "role-adm"]
+    cli = RegistryCli()
+    monkeypatch.setattr(module, "os", SimpleNamespace(geteuid=lambda: 1000))
+    assert cli.run(args) == 1
+    monkeypatch.setattr(module, "os", SimpleNamespace(geteuid=lambda: 0))
+    groups = {"role-ops": SimpleNamespace(gr_gid=1200)}
+    monkeypatch.setattr(module, "grp", SimpleNamespace(getgrnam=groups.__getitem__))
+    assert cli.run(args) == 1
+    groups["role-adm"] = SimpleNamespace(gr_gid=1200)
+    assert cli.run(args) == 1
+    groups["role-adm"] = SimpleNamespace(gr_gid=1201)
+    assert cli.run(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"operator_group": "role-ops", "admin_group": "role-adm"}
+
+
+def test_customer_task_cli_sends_only_customer_and_task(monkeypatch, capsys):
+    def request(self, operation, fields):
+        assert operation == "run"
+        assert fields == {"customer": "tcom", "task": "monitoring.status"}
+        return {"result": {"task": fields["task"]}}
+
+    monkeypatch.setattr(GatewayChannel, "request", request)
+    assert RegistryCli().run(["run", "--customer", "tcom", "--task", "monitoring.status"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"]["task"] == "monitoring.status"

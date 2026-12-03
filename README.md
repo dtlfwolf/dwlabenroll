@@ -38,7 +38,7 @@ Set `EXPIRY_UTC` to a future `YYYY-MM-DDTHH:MM:SSZ` timestamp at most 30
 days away. Keep the request ID and deadline stable across build retries.
 An exact retry returns the same unexpired grant; a changed request or a
 second unexpired grant for the same system/task is rejected. To change a
-task definition, register a new, explicitly versioned name and retire the old
+task definition, register a different name and retire the old
 one. Do not register general interpreters or tools that can execute other
 commands as task handlers.
 
@@ -52,7 +52,67 @@ On an unclean interruption during issuance, there can be an unreferenced
 private key directory. Do not distribute it or adopt it. Review such
 directories against the registry with all issuers stopped before cleanup.
 
-## Manage Provider Staff (0.2.0)
+## Provider Roles by Customer Order (0.5.0)
+
+In provider-role mode, one customer order names one satellite. For example,
+`tcom-hamburg` and `tcom-berlin` are independent orders with independent
+customer approval. The task runner takes `--customer` and `--task`; it
+looks up the internal system identity and pinned SSH endpoint. Existing
+systems and private key paths are not renamed.
+
+Root manages the registry, tasks, endpoints and role policy. The provider
+manages staff in OS groups, not per-customer staff records. Operators can run
+operator tasks for every order where root configured them. Admins can also
+run admin tasks, but neither role can manage enrollment staff, change pins,
+or grant itself permission. An operation that manages other users should
+not be published to either role. For typed self-onboarding, the gateway
+supplies the verified OS username to the product handler; that handler
+must enforce that only the caller's own account is created. Enrollment
+does not create product accounts itself.
+
+For a new order, root can use `customer-register --customer tcom-hamburg`.
+`task-register`, `task-list`, `grant-issue`, and `grant-list` accept
+`--customer` instead of `--system`. Register the task and issue and deliver
+its public authorization as before. Root then configures the approved task
+and minimum staff role, using the existing verified VPN addresses and SSH
+host public key:
+
+```bash
+sudo dwlabenroll order-target-set --customer tcom-hamburg --task monitoring.status \
+  --role operator --address 10.81.0.2 --source-address 10.81.0.1 \
+  --host-key "$verified_satellite_host_key"
+sudo dwlabenroll provider-policy-enable \
+  --operator-group dwlab-operators --admin-group dwlab-admins
+```
+
+The OS groups must already exist and be distinct. The gateway socket is
+local-only and verifies OS peer credentials. The existing
+`dwlab-enroll-deploy` socket uses `dwlab-enroll-operators` for transport
+access; staff on that installer must also be allowed to connect to the
+socket. That group does not authorize tasks in provider-role mode. Run
+the request as the named staff user, without sudo:
+
+```bash
+dwlabenroll run --customer tcom-hamburg --task monitoring.status
+```
+
+The current key grant and the customer's installed authorization are still
+required for each task. Admin membership does not override them. Use
+`order-target-clear --customer ORDER --task TASK` to stop new calls from
+this gateway, or `sudo dwlabenroll audit-list --customer ORDER` for the
+provider audit log. Removing a staff member from the OS role stops new
+gateway calls; it does not cancel running jobs or revoke product logins.
+
+**Upgrade:** Back up the private registry first. Stage the new order targets
+explicitly and review both OS groups before enabling the policy. Cutover
+refuses any existing customer with multiple systems. It archives the old
+staff scopes and target pins without translating them into global privileges,
+then rejects legacy gateway requests and the old staff-management commands.
+Unconfigured tasks stay disabled. Product-side customer consent is not
+changed by cutover. Do not treat installing an older wheel as a rollback of
+the policy; plan both registry state and deployment together.
+
+## Legacy Provider Staff Policy (0.2.0)
 
 On the provider server, create named OS accounts through the existing identity
 system. Group `dwlab-enroll-managers` is eligible to manage staff policies;

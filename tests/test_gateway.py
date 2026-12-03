@@ -12,8 +12,10 @@ import pytest
 from dwlabenroll.domain import EnrollmentError, Task
 from dwlabenroll.gateway import GatewayTarget, GatewayTargetRegistry, OpenSshExecutor, TaskGateway
 from dwlabenroll.management import GatewayChannel, ManagementChannel
-from dwlabenroll.staff import OPERATORS, StaffIdentity
-from dwlabenroll.storage import FileRegistry, PrivateStorage
+from dwlabenroll.provider_policy import ProviderPolicyRegistry, ProviderRolePolicy
+from dwlabenroll.registry import EnrollmentRegistry
+from dwlabenroll.staff import MANAGERS, OPERATORS, StaffIdentity, StaffManagement
+from dwlabenroll.storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
 
 
 TASK = "cmk.enrollment-check"
@@ -190,3 +192,112 @@ def test_typed_gateway_uses_verified_identity_never_persists_secret(gateway):
     assert secret not in repr(invocation)
     with gateway.store.locked() as state:
         assert secret not in str(state)
+
+
+PROVIDER = ProviderRolePolicy("dwlab-operators", "dwlab-admins")
+ORDER_REQUEST = {"customer": "alpha", "task": TASK}
+ADMIN_TASK = "monitoring.configure"
+
+
+def test_provider_roles_apply_across_orders_but_do_not_import_old_grants(gateway):
+    targets = GatewayTargetRegistry(gateway.store)
+    with gateway.store.locked() as state:
+        state["systems"]["sat-b"] = {"system": "sat-b", "customer": "beta"}
+        state["tasks"]["sat-b"] = state["tasks"]["sat-a"]
+        second_grant = "b" * 32
+        state["grants"][second_grant] = {
+            **state["grants"][GRANT], "system": "sat-b", "customer": "beta", "grant_id": second_grant,
+        }
+        gateway.store.save(state)
+    targets.configure_order(0, "beta", TASK, replace(TARGET, address="10.81.0.3"), "operator")
+    policy = ProviderPolicyRegistry(gateway.store)
+    with pytest.raises(EnrollmentError, match="Only provider root"):
+        policy.enable(1003, PROVIDER)
+    policy.enable(0, PROVIDER)
+    assert "error" in gateway.run()
+    gateway.actor = replace(gateway.actor, groups=frozenset({PROVIDER.operator_group}))
+    assert "error" in gateway.gateway.process(1003, "run", ORDER_REQUEST)
+    targets.configure_order(0, "alpha", TASK, TARGET, "operator")
+    for customer, system in (("alpha", "sat-a"), ("beta", "sat-b")):
+        reply = gateway.gateway.process(1003, "run", {**ORDER_REQUEST, "customer": customer})
+        assert reply["result"]["system"] == system
+    with gateway.store.locked() as state:
+        assert state["audit"][-1]["role"] == "operator"
+        assert "staff_policy" not in state and "gateway_targets" not in state
+        archived = state["legacy_provider_policy"]["staff_policy"]
+        assert archived["customers"]["alpha"]["alice"]["uid"] == 1003
+    assert [call.system for call in gateway.calls] == ["sat-a", "sat-b"]
+
+
+def test_task_roles_and_grants_are_rechecked_and_remain_separate(gateway):
+    registry = EnrollmentRegistry(gateway.store, OpenSshKeyIssuer(gateway.storage))
+    registry.register_task("sat-a", Task(ADMIN_TASK, "dwlab-enroll", "/usr/bin/python3", "/opt/fixture/configure"))
+    targets = GatewayTargetRegistry(gateway.store)
+    targets.configure_order(0, "alpha", TASK, TARGET, "operator")
+    admin_target = replace(TARGET, task=ADMIN_TASK)
+    with pytest.raises(EnrollmentError, match="same pinned satellite"):
+        targets.configure_order(0, "alpha", ADMIN_TASK, replace(admin_target, address="10.81.0.3"), "admin")
+    targets.configure_order(0, "alpha", ADMIN_TASK, admin_target, "admin")
+    ProviderPolicyRegistry(gateway.store).enable(0, PROVIDER)
+    request = {**ORDER_REQUEST, "task": ADMIN_TASK}
+    gateway.actor = replace(gateway.actor, groups=frozenset({PROVIDER.operator_group}))
+    assert "role does not permit" in gateway.gateway.process(1003, "run", request)["error"]
+    gateway.actor = replace(gateway.actor, groups=frozenset({PROVIDER.admin_group}))
+    assert "result" in gateway.gateway.process(1003, "run", ORDER_REQUEST)
+    assert "No unique current" in gateway.gateway.process(1003, "run", request)["error"]
+    second_grant = "b" * 32
+    with gateway.store.locked() as state:
+        state["grants"][second_grant] = {**state["grants"][GRANT], "task": ADMIN_TASK, "grant_id": second_grant}
+        gateway.store.save(state)
+    assert "result" in gateway.gateway.process(1003, "run", request)
+    with gateway.store.locked() as state:
+        assert state["audit"][-1]["role"] == "admin"
+    targets.configure_order(0, "alpha", ADMIN_TASK, None)
+    assert "not enabled" in gateway.gateway.process(1003, "run", request)["error"]
+    assert "result" in gateway.gateway.process(1003, "run", ORDER_REQUEST)
+    gateway.actor = replace(gateway.actor, groups=frozenset())
+    assert "role does not permit" in gateway.gateway.process(1003, "run", ORDER_REQUEST)["error"]
+    assert len(gateway.calls) == 3
+
+
+@pytest.mark.parametrize("extra", [{"system": "sat-a"}, {"role": "admin"}, {"actor": "bob"}, {"user": "bob"}])
+def test_order_requests_cannot_supply_a_system_role_or_other_identity(gateway, extra):
+    GatewayTargetRegistry(gateway.store).configure_order(0, "alpha", TASK, TARGET, "operator")
+    ProviderPolicyRegistry(gateway.store).enable(0, PROVIDER)
+    gateway.actor = replace(gateway.actor, groups=frozenset({PROVIDER.admin_group}))
+    assert "error" in gateway.gateway.process(1003, "run", {**ORDER_REQUEST, **extra})
+    assert not gateway.calls
+
+
+def test_provider_roles_do_not_delegate_administration(gateway):
+    targets = GatewayTargetRegistry(gateway.store)
+    ProviderPolicyRegistry(gateway.store).enable(0, PROVIDER)
+    gateway.actor = replace(gateway.actor, groups=frozenset({PROVIDER.admin_group, MANAGERS}))
+    with pytest.raises(EnrollmentError, match="Only provider root"):
+        targets.configure_order(1003, "alpha", TASK, TARGET, "operator")
+    with pytest.raises(EnrollmentError, match="customer-order target commands"):
+        targets.configure(0, "sat-a", TARGET)
+    staff = StaffManagement(gateway.store, gateway)
+    assert "error" in staff.process(1003, "staff-onboard", {"customer": "alpha", "user": "bob"})
+    assert "error" in staff.process(0, "manager-set", {"user": "bob", "customers": ["alpha"]})
+    reply = staff.process(0, "audit-list", {"customer": "alpha"})
+    assert any(event.get("actor") == "alice" and event["result"] == "denied"
+               for event in reply["result"]["events"])
+
+
+def test_cutover_requires_unambiguous_orders_and_preserves_existing_identity(gateway):
+    registry = EnrollmentRegistry(gateway.store, OpenSshKeyIssuer(gateway.storage))
+    assert registry.register_customer("alpha")["system"] == "sat-a"
+    assert registry.register_customer("beta")["system"] == "beta"
+    policy = ProviderPolicyRegistry(gateway.store)
+    registry.register_system("another", "alpha")
+    with pytest.raises(EnrollmentError, match="multiple systems"):
+        policy.enable(0, PROVIDER)
+    assert "result" in gateway.run()
+    with gateway.store.locked() as state:
+        del state["systems"]["another"]
+        gateway.store.save(state)
+    policy.enable(0, PROVIDER)
+    with pytest.raises(EnrollmentError, match="already has a registered system"):
+        registry.register_system("another", "alpha")
+    assert registry.system_for_customer("alpha") == "sat-a"

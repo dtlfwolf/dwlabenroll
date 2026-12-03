@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import grp
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 from .domain import EnrollmentError, Task
 from .gateway import GatewayTarget, GatewayTargetRegistry, OpenSshExecutor, TaskGateway
 from .management import GatewayChannel, LocalChannel, ManagementChannel
+from .provider_policy import ProviderPolicyRegistry, ProviderRolePolicy
 from .registry import EnrollmentRegistry
 from .staff import StaffManagement, SystemIdentityDirectory
 from .storage import FileRegistry, OpenSshKeyIssuer, PrivateStorage
@@ -28,16 +30,22 @@ class RegistryCli:
         system.add_argument("--system", required=True)
         system.add_argument("--customer", required=True)
         commands.add_parser("system-list")
+        commands.add_parser("customer-register").add_argument("--customer", required=True)
         task = commands.add_parser("task-register")
-        for name in ("system", "task", "account", "python", "handler"):
+        self._order_or_system(task)
+        for name in ("task", "account", "python", "handler"):
             task.add_argument(f"--{name}", required=True)
         task.add_argument("--input-kind", choices=("none", Task.SECRET_INPUT), default="none")
-        commands.add_parser("task-list").add_argument("--system", required=True)
+        self._order_or_system(commands.add_parser("task-list"))
         issue = commands.add_parser("grant-issue")
-        for name in ("system", "task", "request-id", "expires-at"):
+        self._order_or_system(issue)
+        for name in ("task", "request-id", "expires-at"):
             issue.add_argument(f"--{name}", required=True)
-        commands.add_parser("grant-list").add_argument("--system", required=True)
+        self._order_or_system(commands.add_parser("grant-list"))
         commands.add_parser("grant-revoke").add_argument("--grant-id", required=True)
+        policy = commands.add_parser("provider-policy-enable", help="Enable order-based provider roles (local root only)")
+        policy.add_argument("--operator-group", required=True)
+        policy.add_argument("--admin-group", required=True)
         manager = commands.add_parser("manager-set", help="Assign manager scopes (local root only)")
         manager.add_argument("--user", required=True)
         scope = manager.add_mutually_exclusive_group(required=True)
@@ -49,10 +57,18 @@ class RegistryCli:
         for name in ("system", "task", "address", "source-address", "host-key"):
             target.add_argument(f"--{name}", required=True)
         commands.add_parser("gateway-target-clear").add_argument("--system", required=True)
+        order_target = commands.add_parser("order-target-set", help="Pin a customer task and role (local root only)")
+        for name in ("customer", "task", "address", "source-address", "host-key"):
+            order_target.add_argument(f"--{name}", required=True)
+        order_target.add_argument("--role", required=True, choices=ProviderRolePolicy.ROLES)
+        clear = commands.add_parser("order-target-clear")
+        clear.add_argument("--customer", required=True)
+        clear.add_argument("--task", required=True)
         for command in ("run", "run-with-password"):
             request = commands.add_parser(command)
-            for name in ("customer", "system", "task"):
+            for name in ("customer", "task"):
                 request.add_argument(f"--{name}", required=True)
+            request.add_argument("--system", help="Legacy policy only")
             if command == "run-with-password":
                 request.add_argument("--password-stdin", action="store_true")
         for command in ("staff-onboard", "staff-offboard", "access-grant", "access-revoke", "access-show", "audit-list"):
@@ -70,23 +86,27 @@ class RegistryCli:
             if args.command in StaffManagement.FIELDS or args.command == "management-serve":
                 return self._staff(args, repository)
             if args.command in {"gateway-serve", "gateway-target-set", "gateway-target-clear",
-                                "run", "run-with-password"}:
+                                "order-target-set", "order-target-clear", "run", "run-with-password"}:
                 return self._gateway(args, repository)
             registry = EnrollmentRegistry(repository, OpenSshKeyIssuer(storage))
-            if args.command == "system-register":
+            if args.command == "provider-policy-enable":
+                result = self._enable_policy(args, repository)
+            elif args.command == "system-register":
                 result = registry.register_system(args.system, args.customer)
+            elif args.command == "customer-register":
+                result = registry.register_customer(args.customer)
             elif args.command == "system-list":
                 result = registry.systems()
             elif args.command == "task-register":
                 result = registry.register_task(
-                    args.system, Task(args.task, args.account, args.python, args.handler, args.input_kind)
+                    self._system(args, registry), Task(args.task, args.account, args.python, args.handler, args.input_kind)
                 )
             elif args.command == "task-list":
-                result = registry.tasks(args.system)
+                result = registry.tasks(self._system(args, registry))
             elif args.command == "grant-issue":
-                result = registry.issue(args.system, args.task, args.request_id, args.expires_at)
+                result = registry.issue(self._system(args, registry), args.task, args.request_id, args.expires_at)
             elif args.command == "grant-list":
-                result = registry.grants(args.system)
+                result = registry.grants(self._system(args, registry))
             else:
                 result = registry.revoke(args.grant_id)
         except EnrollmentError as error:
@@ -97,6 +117,31 @@ class RegistryCli:
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0
+
+    @staticmethod
+    def _order_or_system(parser: argparse.ArgumentParser) -> None:
+        selector = parser.add_mutually_exclusive_group(required=True)
+        selector.add_argument("--customer")
+        selector.add_argument("--system")
+
+    @staticmethod
+    def _system(args: argparse.Namespace, registry: EnrollmentRegistry) -> str:
+        return args.system if args.system is not None else registry.system_for_customer(args.customer)
+
+    @staticmethod
+    def _enable_policy(args: argparse.Namespace, repository: FileRegistry) -> dict:
+        uid = os.geteuid()
+        if uid != 0:
+            raise EnrollmentError("Only provider root can configure the provider role policy.")
+        policy = ProviderRolePolicy(args.operator_group, args.admin_group)
+        try:
+            operator_group = grp.getgrnam(policy.operator_group)
+            admin_group = grp.getgrnam(policy.admin_group)
+        except KeyError:
+            raise EnrollmentError("Create both provider role groups in the OS before enabling the policy.") from None
+        if 0 in {operator_group.gr_gid, admin_group.gr_gid} or operator_group.gr_gid == admin_group.gr_gid:
+            raise EnrollmentError("The provider roles must use distinct non-root OS group IDs.")
+        return ProviderPolicyRegistry(repository).enable(uid, policy)
 
     @staticmethod
     def _staff(args: argparse.Namespace, repository: FileRegistry) -> int:
@@ -111,6 +156,10 @@ class RegistryCli:
             reply = StaffManagement(repository, SystemIdentityDirectory()).process(
                 0, command, {"user": args.user, "customers": args.customers or []},
             )
+        elif command == "audit-list" and os.geteuid() == 0:
+            reply = StaffManagement(repository, SystemIdentityDirectory()).process(
+                0, command, {"customer": args.customer},
+            )
         else:
             fields = {name: getattr(args, name) for name in StaffManagement.FIELDS[command]}
             reply = RegistryCli._request(channel, command, fields)
@@ -124,14 +173,20 @@ class RegistryCli:
             channel.serve_inherited(TaskGateway(repository, SystemIdentityDirectory(), OpenSshExecutor()))
             return 0
         if command in {"run", "run-with-password"}:
-            fields = {name: getattr(args, name) for name in ("customer", "system", "task")}
+            fields = {"customer": args.customer, "task": args.task}
+            if args.system is not None:
+                fields["system"] = args.system
             if command == "run-with-password":
                 fields["password"] = RegistryCli._password(args.password_stdin)
             return RegistryCli._reply(command, RegistryCli._request(channel, command, fields))
         target = None
-        if command == "gateway-target-set":
+        if command in {"gateway-target-set", "order-target-set"}:
             target = GatewayTarget(args.address, args.source_address, args.host_key, args.task)
-        result = GatewayTargetRegistry(repository).configure(os.geteuid(), args.system, target)
+        targets = GatewayTargetRegistry(repository)
+        if command in {"order-target-set", "order-target-clear"}:
+            result = targets.configure_order(os.geteuid(), args.customer, args.task, target, getattr(args, "role", None))
+        else:
+            result = targets.configure(os.geteuid(), args.system, target)
         return RegistryCli._reply(command, {"result": result})
 
     @staticmethod

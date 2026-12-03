@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 from uuid import uuid4
 
 from .domain import EnrollmentError, Policy, Task
+from .provider_policy import CustomerOrders, ProviderRolePolicy
 from .storage import FileRegistry
 
 
@@ -40,16 +41,36 @@ class EnrollmentRegistry:
     def register_system(self, system: str, customer: str) -> dict:
         """Register a stable system name and immutable customer binding."""
         system, customer = Policy.identifier(system), Policy.identifier(customer)
-        definition = {"system": system, "customer": customer}
         with self._repository.locked() as state:
-            previous = state["systems"].get(system)
-            if previous is not None and previous != definition:
-                raise EnrollmentError("The system already belongs to a different customer.")
-            if previous is None:
-                state["systems"][system] = definition
-                self._audit(state, "register-system", system=system, customer=customer)
-                self._repository.save(state)
+            return self._register_system(state, system, customer)
+
+    def register_customer(self, customer: str) -> dict:
+        """Register a new order by name or retain its existing system binding."""
+        customer = Policy.identifier(customer)
+        with self._repository.locked() as state:
+            if any(record["customer"] == customer for record in state["systems"].values()):
+                return dict(state["systems"][CustomerOrders.resolve(state, customer)])
+            return self._register_system(state, customer, customer)
+
+    def _register_system(self, state: dict, system: str, customer: str) -> dict:
+        definition = {"system": system, "customer": customer}
+        previous = state["systems"].get(system)
+        if previous is not None and previous != definition:
+            raise EnrollmentError("The system already belongs to a different customer.")
+        if previous is None:
+            if ProviderRolePolicy.STATE_KEY in state and any(
+                record["customer"] == customer for record in state["systems"].values()
+            ):
+                raise EnrollmentError("This customer order already has a registered system.")
+            state["systems"][system] = definition
+            self._audit(state, "register-system", system=system, customer=customer)
+            self._repository.save(state)
         return definition
+
+    def system_for_customer(self, customer: str) -> str:
+        """Resolve a standalone command's order name without changing existing keys."""
+        with self._repository.locked() as state:
+            return CustomerOrders.resolve(state, customer)
 
     def register_task(self, system: str, task: Task) -> dict:
         """Approve an immutable task definition on a registered system."""
@@ -61,7 +82,9 @@ class EnrollmentRegistry:
             tasks = state["tasks"].setdefault(system, {})
             previous = tasks.get(task.name)
             if previous is not None and Task(**previous) != task:
-                raise EnrollmentError("Task already defined; register an explicitly versioned name for changes.")
+                raise EnrollmentError(
+                    "Task already defined under this name; existing key authorizations are unchanged."
+                )
             if previous is None:
                 tasks[task.name] = definition
                 self._audit(state, "register-task", system=system, task=task.name)

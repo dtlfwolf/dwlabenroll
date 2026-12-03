@@ -13,7 +13,8 @@ from typing import Protocol
 from uuid import uuid4
 
 from .domain import EnrollmentError, Policy, Task
-from .staff import IdentityDirectory, OPERATORS
+from .provider_policy import CustomerOrders, ProviderRolePolicy
+from .staff import IdentityDirectory, OPERATORS, StaffIdentity
 from .storage import FileRegistry, PrivateStorage
 from .task_input import OperatorPassword
 
@@ -107,6 +108,8 @@ class GatewayTargetRegistry:
             raise EnrollmentError("Only provider root can configure a gateway target.")
         system = Policy.identifier(system)
         with self._repository.locked() as state:
+            if ProviderRolePolicy.STATE_KEY in state:
+                raise EnrollmentError("Use the customer-order target commands in provider-role mode.")
             record = state["systems"].get(system)
             if not record:
                 raise EnrollmentError("Unknown registered system.")
@@ -126,6 +129,41 @@ class GatewayTargetRegistry:
             })
             self._repository.save(state)
         return {"system": system, "enabled": target is not None}
+
+    def configure_order(self, uid: int, customer: str, task: str, target: GatewayTarget | None,
+                        minimum_role: str | None = None) -> dict:
+        """Pin or clear one order task and its provider role without importing legacy grants."""
+        if uid != 0:
+            raise EnrollmentError("Only provider root can configure a gateway target.")
+        customer, task = Policy.identifier(customer), Policy.operation(task)
+        if ((target is None and minimum_role is not None)
+                or (target is not None and (target.task != task or minimum_role not in ProviderRolePolicy.ROLES))):
+            raise EnrollmentError("An enabled order target requires a matching task and provider role.")
+        with self._repository.locked() as state:
+            system = CustomerOrders.resolve(state, customer)
+            targets = state.setdefault("order_targets", {}).setdefault(customer, {})
+            if target is None:
+                targets.pop(task, None)
+            elif task not in state["tasks"].get(system, {}):
+                raise EnrollmentError("Register the task on this order before enabling it on the gateway.")
+            else:
+                endpoint = asdict(target)
+                if any(
+                    existing["target"][key] != endpoint[key]
+                    for other, existing in targets.items() if other != task
+                    for key in ("address", "source_address", "host_key")
+                ):
+                    raise EnrollmentError("All tasks for this order must use the same pinned satellite endpoint.")
+                targets[task] = {"target": endpoint, "minimum_role": minimum_role}
+            state["audit"].append({
+                "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "category": "task-gateway", "action": "order-target-set" if target else "order-target-clear",
+                "uid": uid, "actor": "root", "customer": customer, "system": system, "task": task,
+                "result": "allowed", "request_id": uuid4().hex,
+                **({"minimum_role": minimum_role} if target else {}),
+            })
+            self._repository.save(state)
+        return {"customer": customer, "task": task, "enabled": target is not None}
 
 
 class TaskGateway:
@@ -148,7 +186,11 @@ class TaskGateway:
                 if isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]{1,63}", value):
                     event[key] = value
             try:
-                required = {"customer", "system", "task"}
+                required = {"customer", "task"}
+                if ProviderRolePolicy.STATE_KEY not in state:
+                    required.add("system")
+                if ProviderRolePolicy.STATE_KEY in state and "system" in fields:
+                    raise EnrollmentError("Use only --customer and --task in provider-role mode.")
                 if operation == "run-with-password":
                     required.add("password")
                 if operation not in {"run", "run-with-password"} or set(fields) != required:
@@ -161,8 +203,11 @@ class TaskGateway:
                     invocation = replace(invocation, credentials=OperatorPassword(
                         event["actor"], event["request_id"], fields["password"],
                     ))
-            except (EnrollmentError, KeyError) as denial:
-                reason = str(denial) if isinstance(denial, EnrollmentError) else "Provider account could not be resolved."
+            except (EnrollmentError, KeyError, TypeError) as denial:
+                reason = (
+                    str(denial) if isinstance(denial, EnrollmentError)
+                    else "Provider identity or task configuration could not be resolved."
+                )
                 self._audit(state, event, "denied", reason=reason)
                 return {"request_id": event["request_id"], "error": reason}
             self._audit(state, event, "started")
@@ -185,25 +230,47 @@ class TaskGateway:
 
     def _authorize(self, state: dict, uid: int, fields: dict, event: dict) -> TaskInvocation:
         customer = Policy.identifier(fields["customer"])
-        system = Policy.identifier(fields["system"])
         task = Policy.operation(fields["task"])
         actor = self._directory.by_uid(uid)
         if actor.uid == uid:
             event["actor"] = actor.name
-        if uid == 0 or actor.uid != uid or OPERATORS not in actor.groups:
-            raise EnrollmentError("Enrollment operator role required.")
-        staff = state.get("staff_policy", {}).get("customers", {}).get(customer, {}).get(actor.name, {})
-        if (staff.get("uid") != actor.uid or task not in staff.get("grants", {}).get(system, [])
-                or state["systems"].get(system, {}).get("customer") != customer):
-            raise EnrollmentError("Task is not permitted for this customer and satellite.")
+        if uid == 0 or actor.uid != uid:
+            raise EnrollmentError("A verified non-root provider identity is required.")
+        if ProviderRolePolicy.STATE_KEY in state:
+            system = CustomerOrders.resolve(state, customer)
+            event["system"] = system
+            order_task = state.get("order_targets", {}).get(customer, {}).get(task)
+            if not order_task:
+                raise EnrollmentError("Task is not enabled for this customer order.")
+            policy = ProviderRolePolicy(**state[ProviderRolePolicy.STATE_KEY])
+            event["role"] = policy.authorize(actor.groups, order_task["minimum_role"])
+            configured = order_task["target"]
+        else:
+            system = Policy.identifier(fields["system"])
+            configured = self._legacy_target(state, actor, customer, system, task)
         definition = state["tasks"].get(system, {}).get(task)
-        configured = state.get("gateway_targets", {}).get(system)
         if not definition or not configured:
             raise EnrollmentError("Task is not enabled on the gateway.")
         target = GatewayTarget(**configured)
         approved = Task(**definition)
         if target.task != task or approved.name != task:
             raise EnrollmentError("Task is not enabled on the gateway.")
+        return self._invocation(state, event, system, customer, approved, target)
+
+    @staticmethod
+    def _legacy_target(state: dict, actor: StaffIdentity, customer: str, system: str,
+                       task: str) -> dict | None:
+        if OPERATORS not in actor.groups:
+            raise EnrollmentError("Enrollment operator role required.")
+        staff = state.get("staff_policy", {}).get("customers", {}).get(customer, {}).get(actor.name, {})
+        if (staff.get("uid") != actor.uid or task not in staff.get("grants", {}).get(system, [])
+                or state["systems"].get(system, {}).get("customer") != customer):
+            raise EnrollmentError("Task is not permitted for this customer and satellite.")
+        return state.get("gateway_targets", {}).get(system)
+
+    def _invocation(self, state: dict, event: dict, system: str, customer: str,
+                    approved: Task, target: GatewayTarget) -> TaskInvocation:
+        task = approved.name
         now = datetime.now(timezone.utc)
         grants = [
             grant_id for grant_id, record in state["grants"].items()
